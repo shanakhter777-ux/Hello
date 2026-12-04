@@ -1,0 +1,92 @@
+name: Remote Dev PC
+
+# Use for building and testing THIS repo's software only
+# (GitHub Actions terms).
+on:
+  workflow_dispatch:
+    inputs:
+      hours:
+        description: "Hours to keep the session (max 5.5)"
+        default: "4"
+      idle_minutes:
+        description: "End early after this many idle minutes"
+        default: "45"
+      choco_packages:
+        description: "Optional tools to install, space separated (e.g. godot)"
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: remote-dev-pc
+  cancel-in-progress: false
+
+jobs:
+  session:
+    runs-on: windows-2022
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Join Tailscale
+        uses: tailscale/github-action@v3
+        with:
+          authkey: ${{ secrets.TS_AUTHKEY }}
+          hostname: gh-dev-${{ github.run_id }}
+
+      - name: Enable RDP (Tailscale only)
+        shell: pwsh
+        env:
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+        run: |
+          if (-not $env:RDP_PASSWORD) { throw "RDP_PASSWORD secret is missing" }
+          New-Item C:\work -ItemType Directory -Force | Out-Null
+          Set-ItemProperty 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name fDenyTSConnections -Value 0
+          Set-Service TermService -StartupType Automatic
+          Start-Service TermService
+          Disable-NetFirewallRule -DisplayGroup "Remote Desktop" -ErrorAction SilentlyContinue
+          New-NetFirewallRule -DisplayName "RDP via Tailscale only" -Direction Inbound -Protocol TCP -LocalPort 3389 -RemoteAddress 100.64.0.0/10 -Action Allow | Out-Null
+          net user runneradmin "$env:RDP_PASSWORD"
+          if ($LASTEXITCODE -ne 0) { throw "Password rejected: use a longer, more complex RDP_PASSWORD" }
+          $ip = (Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -like '100.*' } | Select-Object -First 1).IPAddress
+          Write-Host "=============================================="
+          Write-Host "CONNECT TO: $ip   user: runneradmin"
+          Write-Host "=============================================="
+
+      - name: Install optional tools
+        if: ${{ inputs.choco_packages != '' }}
+        shell: pwsh
+        env:
+          PKGS: ${{ inputs.choco_packages }}
+        run: |
+          $pkgs = $env:PKGS -split '\s+' | Where-Object { $_ }
+          choco install -y @pkgs
+
+      - name: Keep session alive
+        shell: pwsh
+        env:
+          HOURS: ${{ inputs.hours }}
+          IDLE: ${{ inputs.idle_minutes }}
+        run: |
+          $h = [math]::Min([double]$env:HOURS, 5.5)
+          $deadline = (Get-Date).AddHours($h)
+          $lastActive = Get-Date
+          while ((Get-Date) -lt $deadline) {
+            Start-Sleep -Seconds 60
+            if (Get-NetTCPConnection -LocalPort 3389 -State Established -ErrorAction SilentlyContinue) {
+              $lastActive = Get-Date
+            } elseif (((Get-Date) - $lastActive).TotalMinutes -ge [int]$env:IDLE) {
+              Write-Host "Idle, ending session."
+              break
+            }
+          }
+
+      - name: Save work
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: work-${{ github.run_id }}
+          path: C:\work
+          if-no-files-found: ignore
+          retention-days: 3
