@@ -1,8 +1,8 @@
 name: Remote Dev PC (BMBC Pre-Loaded)
 
 # Use for building and testing THIS repo's software only (GitHub Actions terms).
-# Automatically installs Rojo, Node/Chrrxs Roblox Studio MCP, rclone, Roblox Studio,
-# pulls your BMBC files from Google Drive into C:\work\bmbc, and backs up builds on exit.
+# Anti-freeze edition: multi-session RDP + Tailscale-only OpenSSH recovery +
+# auto-installs Rojo, rclone, Chrrxs Roblox MCP, Studio installer + auto Google Drive sync.
 on:
   workflow_dispatch:
     inputs:
@@ -16,8 +16,8 @@ on:
         description: "Google Drive remote folder path (rclone, empty = Drive root)"
         default: ""
       bmbc_build_zip:
-        description: "Latest BMBC build zip filename in Drive to auto-download & unzip"
-        default: "bmbc_v0_13_2.zip"
+        description: "Latest BMBC build zip filename in Drive (checks root and BMBC_Builds/)"
+        default: "bmbc_v0_16_0.zip"
       install_roblox_studio:
         description: "Pre-download Roblox Studio installer on Desktop (true/false)"
         default: "true"
@@ -45,26 +45,40 @@ jobs:
           authkey: ${{ secrets.TS_AUTHKEY }}
           hostname: gh-dev-${{ github.run_id }}
 
-      - name: Enable RDP (Tailscale only)
+      - name: Enable Multi-Session RDP + Recovery SSH (Tailscale only)
         shell: pwsh
         env:
           RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
         run: |
           if (-not $env:RDP_PASSWORD) { throw "RDP_PASSWORD secret is missing" }
-          New-Item C:\work\bmbc -ItemType Directory -Force | Out-Null
           New-Item C:\work\bmbc\project -ItemType Directory -Force | Out-Null
           New-Item C:\work\bmbc\audio -ItemType Directory -Force | Out-Null
           New-Item C:\work\bmbc\builds -ItemType Directory -Force | Out-Null
+
+          # Enable RDP + allow multiple sessions so Local Session Manager never deadlocks on reconnect
           Set-ItemProperty 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name fDenyTSConnections -Value 0
+          Set-ItemProperty 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name fSingleSessionPerUser -Value 0
           Set-Service TermService -StartupType Automatic
           Start-Service TermService
           Disable-NetFirewallRule -DisplayGroup "Remote Desktop" -ErrorAction SilentlyContinue
           New-NetFirewallRule -DisplayName "RDP via Tailscale only" -Direction Inbound -Protocol TCP -LocalPort 3389 -RemoteAddress 100.64.0.0/10 -Action Allow | Out-Null
+
+          # Enable Tailscale-only OpenSSH recovery shell (unstick RDP from Termux without cancelling!)
+          try {
+            Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0 -ErrorAction SilentlyContinue | Out-Null
+            Set-Service -Name sshd -StartupType Automatic -ErrorAction SilentlyContinue
+            Start-Service sshd -ErrorAction SilentlyContinue
+            New-NetFirewallRule -DisplayName "SSH via Tailscale only" -Direction Inbound -Protocol TCP -LocalPort 22 -RemoteAddress 100.64.0.0/10 -Action Allow | Out-Null
+          } catch {
+            Write-Host "Note: OpenSSH setup skipped: $_"
+          }
+
           net user runneradmin "$env:RDP_PASSWORD"
           if ($LASTEXITCODE -ne 0) { throw "Password rejected: use a longer, more complex RDP_PASSWORD" }
           $ip = (Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -like '100.*' } | Select-Object -First 1).IPAddress
           Write-Host "=============================================="
-          Write-Host "CONNECT TO: $ip   user: runneradmin"
+          Write-Host "RDP: $ip   user: runneradmin"
+          Write-Host "SSH: ssh runneradmin@$ip  (recovery from Termux)"
           Write-Host "=============================================="
 
       - name: Pre-load BMBC Dev Stack (rclone, Rojo, Chrrxs Roblox MCP, Studio)
@@ -74,21 +88,17 @@ jobs:
           PKGS: ${{ inputs.choco_packages }}
           ROBLOX_API_KEY: ${{ secrets.ROBLOX_API_KEY }}
         run: |
-          # 1. Core CLI tools via Chocolatey
           choco install -y rclone rojo
           if ($env:PKGS) {
             $pkgs = $env:PKGS -split '\s+' | Where-Object { $_ }
             if ($pkgs.Count -gt 0) { choco install -y @pkgs }
           }
 
-          # 2. Refresh PATH for newly installed tools
           $env:Path = [System.Environment]::GetEnvironmentVariable("Path","Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path","User")
 
-          # 3. Pre-cache Chrrxs Roblox Studio MCP & auto-install Studio plugin
-          Write-Host "Installing @chrrxs/robloxstudio-mcp@latest..."
-          npx -y @chrrxs/robloxstudio-mcp@latest --auto-install-plugin || Write-Host "MCP plugin will finish installing once Roblox Studio opens."
+          Write-Host "Pre-caching @chrrxs/robloxstudio-mcp@latest..."
+          npx -y @chrrxs/robloxstudio-mcp@latest --auto-install-plugin || Write-Host "MCP plugin will install after Studio launches."
 
-          # 4. Write local .env for MCP / Open Cloud scripts (never committed)
           if ($env:ROBLOX_API_KEY) {
             @(
               "ROBLOX_API_KEY=$env:ROBLOX_API_KEY"
@@ -97,7 +107,6 @@ jobs:
             ) | Set-Content -Path "C:\work\bmbc\.env" -Encoding UTF8
           }
 
-          # 5. Pre-download Roblox Studio installer onto runneradmin Desktop
           if ($env:INSTALL_STUDIO -eq "true") {
             $desk = "C:\Users\runneradmin\Desktop"
             New-Item $desk -ItemType Directory -Force | Out-Null
@@ -109,7 +118,6 @@ jobs:
             }
           }
 
-          # 6. Create Desktop shortcut to C:\work\bmbc
           $ws = New-Object -ComObject WScript.Shell
           $sc = $ws.CreateShortcut("C:\Users\runneradmin\Desktop\BMBC_Work.lnk")
           $sc.TargetPath = "C:\work\bmbc"
@@ -123,7 +131,7 @@ jobs:
           BUILD_ZIP: ${{ inputs.bmbc_build_zip }}
         run: |
           if (-not $env:RCLONE_CONF) {
-            Write-Host "WARNING: RCLONE_CONF secret not set — skipping automatic Google Drive download."
+            Write-Host "WARNING: RCLONE_CONF secret not set — skipping Google Drive download."
             exit 0
           }
           $rcloneDir = "C:\Users\runneradmin\AppData\Roaming\rclone"
@@ -131,24 +139,29 @@ jobs:
           $env:RCLONE_CONF | Set-Content -Path "$rcloneDir\rclone.conf" -Encoding UTF8
           $env:RCLONE_CONFIG = "$rcloneDir\rclone.conf"
 
-          $prefix = if ($env:GDRIVE_FOLDER) { "gdrive:$($env:GDRIVE_FOLDER.Trim('/'))/" } else { "gdrive:" }
-          $files = @(
-            "Bmbc Handoff.md",
-            $env:BUILD_ZIP,
-            "bmbc_all_audio.zip"
-          )
+          $root = if ($env:GDRIVE_FOLDER) { "gdrive:$($env:GDRIVE_FOLDER.Trim('/'))/" } else { "gdrive:" }
 
-          foreach ($f in $files) {
-            Write-Host "Downloading $prefix$f -> C:\work\bmbc\"
-            rclone copy "$prefix$f" "C:\work\bmbc" --progress || Write-Host "Note: $f not found at $prefix$f"
+          # Download handoff + audio pack from Drive root/folder
+          foreach ($f in @("Bmbc Handoff.md", "BMBC_HANDOFF.md", "bmbc_all_audio.zip")) {
+            rclone copy "$root$f" "C:\work\bmbc" --progress 2>$null
           }
 
-          # Auto-extract the latest build & audio pack so Antigravity + Rojo are ready immediately
-          $buildPath = Join-Path "C:\work\bmbc" $env:BUILD_ZIP
+          # Download latest build zip (checks Drive root first, then BMBC_Builds/)
+          $zipName = Split-Path $env:BUILD_ZIP -Leaf
+          rclone copy "$root$($env:BUILD_ZIP)" "C:\work\bmbc" --progress 2>$null
+          if (-not (Test-Path "C:\work\bmbc\$zipName")) {
+            rclone copy "${root}BMBC_Builds/$zipName" "C:\work\bmbc" --progress 2>$null
+          }
+
+          # Auto-extract build & audio pack
+          $buildPath = "C:\work\bmbc\$zipName"
           if (Test-Path $buildPath) {
             Expand-Archive -Path $buildPath -DestinationPath "C:\work\bmbc\project" -Force
-            Write-Host "Extracted $env:BUILD_ZIP into C:\work\bmbc\project"
+            Write-Host "Extracted $zipName into C:\work\bmbc\project"
+          } else {
+            Write-Host "Note: $zipName not found in Drive root or BMBC_Builds/"
           }
+
           $audioPath = "C:\work\bmbc\bmbc_all_audio.zip"
           if (Test-Path $audioPath) {
             Expand-Archive -Path $audioPath -DestinationPath "C:\work\bmbc\audio" -Force
@@ -166,7 +179,9 @@ jobs:
           $lastActive = Get-Date
           while ((Get-Date) -lt $deadline) {
             Start-Sleep -Seconds 60
-            if (Get-NetTCPConnection -LocalPort 3389 -State Established -ErrorAction SilentlyContinue) {
+            $rdp = Get-NetTCPConnection -LocalPort 3389 -State Established -ErrorAction SilentlyContinue
+            $ssh = Get-NetTCPConnection -LocalPort 22 -State Established -ErrorAction SilentlyContinue
+            if ($rdp -or $ssh) {
               $lastActive = Get-Date
             } elseif (((Get-Date) - $lastActive).TotalMinutes -ge [int]$env:IDLE) {
               Write-Host "Idle, ending session."
@@ -183,18 +198,19 @@ jobs:
         run: |
           if (-not $env:RCLONE_CONF) { exit 0 }
           $env:RCLONE_CONFIG = "C:\Users\runneradmin\AppData\Roaming\rclone\rclone.conf"
-          $prefix = if ($env:GDRIVE_FOLDER) { "gdrive:$($env:GDRIVE_FOLDER.Trim('/'))" } else { "gdrive:" }
+          $root = if ($env:GDRIVE_FOLDER) { "gdrive:$($env:GDRIVE_FOLDER.Trim('/'))" } else { "gdrive:" }
+          $buildsRemote = if ($env:GDRIVE_FOLDER) { "$root/BMBC_Builds" } else { "gdrive:BMBC_Builds" }
 
-          # Upload updated handoff file back to Drive root/folder
-          if (Test-Path "C:\work\bmbc\Bmbc Handoff.md") {
-            rclone copy "C:\work\bmbc\Bmbc Handoff.md" "$prefix" --progress
+          foreach ($hf in @("C:\work\bmbc\Bmbc Handoff.md", "C:\work\bmbc\BMBC_HANDOFF.md")) {
+            if (Test-Path $hf) { rclone copy "$hf" "$root" --progress }
           }
-          if (Test-Path "C:\work\bmbc\BMBC_HANDOFF.md") {
-            rclone copy "C:\work\bmbc\BMBC_HANDOFF.md" "$prefix" --progress
-          }
-          # Upload any new builds saved in C:\work\bmbc\builds\
+
+          # Upload everything in C:\work\bmbc\builds\ PLUS any new bmbc_v*.zip dropped directly in C:\work\bmbc\
           if (Test-Path "C:\work\bmbc\builds") {
-            rclone copy "C:\work\bmbc\builds" "$prefix/BMBC_Builds" --progress
+            rclone copy "C:\work\bmbc\builds" "$buildsRemote" --progress
+          }
+          Get-ChildItem "C:\work\bmbc" -Filter "bmbc_v*.zip" -ErrorAction SilentlyContinue | ForEach-Object {
+            rclone copy $_.FullName "$buildsRemote" --progress
           }
 
       - name: Save work (GitHub Artifact backup)
